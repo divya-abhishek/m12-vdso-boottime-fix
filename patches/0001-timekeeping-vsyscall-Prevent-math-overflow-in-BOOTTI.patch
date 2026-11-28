@@ -1,0 +1,67 @@
+From 37a4f6882ab7691ff4de0d77d8c467d40767fa36 Mon Sep 17 00:00:00 2001
+From: divya-abhishek <divya-abhishek@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 05:49:36 +0000
+Subject: [PATCH] timekeeping/vsyscall: Prevent math overflow in BOOTTIME
+ update
+
+The generic VDSO update for CLOCK_BOOTTIME shifts the full nanosecond
+boot time offset left by the clocksource shift. That overflows u64 once
+the accumulated suspend time reaches 2^(64 - shift) ns. With shift 24
+this is 2^40 ns (about 1099.5 s), after which CLOCK_BOOTTIME read through
+the vDSO (clock_gettime, used by Android's SystemClock.elapsedRealtime)
+runs behind the kernel's real boottime by a multiple of that amount.
+
+Android's AlarmManager then arms timerfds with times that are already in
+the past for the kernel, the timers fire instantly and the alarm thread
+spins at 100% of one core.
+
+Split the offset into seconds and nanoseconds so that only the sub-second
+part is shifted. This is a simplified equivalent of upstream commit
+b99328a60a48 ("timekeeping/vsyscall: Prevent math overflow in BOOTTIME
+update"), which fixes the regression introduced by 44f57d788e7d
+("timekeeping: Provide a generic update_vsyscall() implementation").
+---
+ kernel/time/vsyscall.c | 27 +++++++++++++++++++++------
+ 1 file changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/kernel/time/vsyscall.c b/kernel/time/vsyscall.c
+index 565ab0691..514c2f1c2 100644
+--- a/kernel/time/vsyscall.c
++++ b/kernel/time/vsyscall.c
+@@ -50,12 +50,27 @@ static inline void update_vdso_data(struct vdso_data *vdata,
+ 	vdso_ts->sec	= tk->raw_sec;
+ 	vdso_ts->nsec	= tk->tkr_raw.xtime_nsec;
+ 
+-	/* CLOCK_BOOTTIME */
+-	vdso_ts		= &vdata[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME];
+-	vdso_ts->sec	= tk->xtime_sec + tk->wall_to_monotonic.tv_sec;
+-	nsec = tk->tkr_mono.xtime_nsec;
+-	nsec += ((u64)(tk->wall_to_monotonic.tv_nsec +
+-		       ktime_to_ns(tk->offs_boot)) << tk->tkr_mono.shift);
++	/*
++	 * CLOCK_BOOTTIME
++	 *
++	 * Do not shift the full nanosecond boot offset left by the clocksource
++	 * shift: that overflows u64 once accumulated suspend time reaches
++	 * 2^(64 - shift) ns (2^40 ns = ~1099.5 s for shift 24) and makes
++	 * CLOCK_BOOTTIME in the vDSO jump backwards by that amount.
++	 * Split the offset into sec + nsec and only shift the nsec part.
++	 * (Equivalent of upstream b99328a60a48 "timekeeping/vsyscall: Prevent
++	 * math overflow in BOOTTIME update".)
++	 */
++	{
++		struct timespec64 boot = ns_to_timespec64(ktime_to_ns(tk->offs_boot));
++
++		vdso_ts		= &vdata[CS_HRES_COARSE].basetime[CLOCK_BOOTTIME];
++		vdso_ts->sec	= tk->xtime_sec + tk->wall_to_monotonic.tv_sec +
++				  boot.tv_sec;
++		nsec = tk->tkr_mono.xtime_nsec;
++		nsec += ((u64)(tk->wall_to_monotonic.tv_nsec + boot.tv_nsec)
++			 << tk->tkr_mono.shift);
++	}
+ 	while (nsec >= (((u64)NSEC_PER_SEC) << tk->tkr_mono.shift)) {
+ 		nsec -= (((u64)NSEC_PER_SEC) << tk->tkr_mono.shift);
+ 		vdso_ts->sec++;
+-- 
+2.43.0
+
